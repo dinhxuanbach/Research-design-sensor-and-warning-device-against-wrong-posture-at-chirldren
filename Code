@@ -1,0 +1,138 @@
+#include <Wire.h>
+#include <MPU6050_tockn.h>
+#include <Adafruit_SSD1306.h>
+#include <Adafruit_GFX.h>
+
+// OLED config
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET     -1
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+// MPU6050
+MPU6050 mpu6050(Wire);
+
+// Buzzer
+const int buzzerPin = 9;
+const float angleThreshold = 25.0;
+const unsigned long bendDuration = 2000; // Thời gian cần giữ cúi (2 giây)
+// Kalman filter variables
+float Q_angle = 0.01;
+float Q_gyro = 0.01;
+float R_angle = 0.03;
+
+float x_angle = 0.0;
+float x_bias = 0.0;
+float P_00 = 0, P_01 = 0, P_10 = 0, P_11 = 1;
+
+// Counter
+int bowCount = 0;
+bool wasBent = false;
+
+// Kalman filter function
+float kalmanUpdate(float newAngle, float newRate, float dt) {
+  x_angle += (newRate - x_bias) * dt;
+  P_00 += dt * (dt * P_11 - P_01 - P_10 + Q_angle);
+  P_01 -= dt * P_11;
+  P_10 -= dt * P_11;
+  P_11 += Q_gyro * dt;
+
+  float y = newAngle - x_angle;
+  float S = P_00 + R_angle;
+  float K_0 = P_00 / S;
+  float K_1 = P_10 / S;
+
+  x_angle += K_0 * y;
+  x_bias += K_1 * y;
+
+  float P00_temp = P_00;
+  float P01_temp = P_01;
+
+  P_00 -= K_0 * P00_temp;
+  P_01 -= K_0 * P01_temp;
+  P_10 -= K_1 * P00_temp;
+  P_11 -= K_1 * P01_temp;
+
+  return x_angle;
+}
+
+void updateDisplay() {
+  display.clearDisplay();
+  display.setTextSize(2);
+  display.setTextColor(WHITE);
+  display.setCursor(0, 0);
+  display.println("Bow Count:");
+  display.setTextSize(3);
+  display.setCursor(0, 30);
+  display.println(bowCount);
+  display.display();
+}
+
+void setup() {
+  Serial.begin(115200);
+  Wire.begin();
+
+  // Khởi tạo OLED
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println(F("SSD1306 allocation failed"));
+    while (1);
+  }
+
+  display.clearDisplay();
+  display.display();
+  delay(1000);
+  updateDisplay();
+
+  // Khởi tạo MPU6050
+  mpu6050.begin();
+  mpu6050.calcGyroOffsets(true);
+
+  // Buzzer
+  pinMode(buzzerPin, OUTPUT);
+  digitalWrite(buzzerPin, LOW);
+}
+
+void loop() {
+  static unsigned long lastTime = millis();
+  static unsigned long bendStartTime = 0;
+  static bool isBending = false;
+  static bool alreadyCounted = false;
+  unsigned long now = millis();
+
+  float dt = (now - lastTime) / 1000.0;
+  lastTime = now;
+
+  mpu6050.update();
+
+  float rawAngle = mpu6050.getAngleX();
+  float gyroRate = mpu6050.getGyroX();
+  float filteredAngle = kalmanUpdate(rawAngle, gyroRate, dt);
+
+  Serial.print(rawAngle); Serial.print(",");
+  Serial.print(filteredAngle); Serial.print(",");
+  Serial.println(angleThreshold);
+
+  // Kiểm tra nếu cúi đầu vượt ngưỡng
+  if (abs(filteredAngle) > angleThreshold) {
+    if (!isBending) {
+      // Bắt đầu cúi đầu
+      bendStartTime = now;
+      isBending = true;
+      alreadyCounted = false;
+    } else if (!alreadyCounted && (now - bendStartTime >= 2000)) { // 2 giây
+      bowCount++;
+      updateDisplay();
+
+      digitalWrite(buzzerPin, HIGH);
+      delay(100);
+      digitalWrite(buzzerPin, LOW);
+
+      alreadyCounted = true;
+    }
+  } else {
+    // Không còn cúi nữa, reset biến
+    isBending = false;
+  }
+
+  delay(10);
+}
